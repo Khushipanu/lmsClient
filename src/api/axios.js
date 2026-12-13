@@ -74,12 +74,55 @@ export const refreshSession = (staleAccess = getAccessToken()) => {
 
 const AUTH_ENDPOINTS = /\/api\/user\/(login|refresh|logout|register|verify|forgot|reset)\b/;
 
+// Refresh shortly before the access token runs out, so a request never leaves
+// with a token that expires on its way to the server: 30 s before, or a
+// quarter of the token's lifetime if that is shorter.
+const EXPIRY_MARGIN_MS = 30 * 1000;
+
+/** { iat, exp } in ms from the JWT payload, or null if it can't be read. */
+const tokenTimes = (token) => {
+  try {
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const { iat, exp } = JSON.parse(atob(payload));
+    return typeof exp === "number" ? { iat: (iat || 0) * 1000, exp: exp * 1000 } : null;
+  } catch {
+    return null;
+  }
+};
+
+/** True when the access token is missing or about to expire and a refresh token can replace it. */
+const needsRefresh = (token) => {
+  if (!getRefreshToken()) return false;
+  if (!token) return true;
+  const times = tokenTimes(token);
+  if (!times) return false;
+  const margin = Math.min(EXPIRY_MARGIN_MS, (times.exp - times.iat) / 4);
+  return times.exp - Date.now() < margin;
+};
+
 const WAKE_TOAST = "server-waking";
 let slowTimer = null;
 let inFlight = 0;
 
-api.interceptors.request.use((config) => {
-  const token = getAccessToken();
+api.interceptors.request.use(async (config) => {
+  let token = getAccessToken();
+
+  // Proactive refresh: swap a (nearly) expired access token before sending,
+  // instead of waiting for a 401. If it fails, send the request anyway: the
+  // response interceptor below still handles a 401.
+  if (!AUTH_ENDPOINTS.test(config.url || "") && needsRefresh(token)) {
+    try {
+      token = await refreshSession(token);
+    } catch (err) {
+      // Refresh token rejected (logged out, password changed, expired): end the
+      // session now so the 401 that follows doesn't try a second refresh.
+      if (err.response?.status === 401 && getRefreshToken()) {
+        clearTokens();
+        window.dispatchEvent(new Event("auth:logout"));
+      }
+      token = getAccessToken();
+    }
+  }
   if (token) config.headers.token = token;
 
   if (config.skipWakeToast) return config; // e.g. long video uploads
